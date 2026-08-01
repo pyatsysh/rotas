@@ -1,0 +1,1076 @@
+#!/usr/bin/env python3
+"""rotas: advisory resource leases for coding agents sharing one workstation.
+
+Several coding agents on one machine cannot see each other's work. On WSL2
+nvidia-smi reports a compute pid with [N/A] for its memory, and a Windows-side
+process does not appear at all. The first anyone learns of an undeclared GPU
+job is an OOM, or a test that flakes under contention and cannot be trusted
+in either direction.
+
+A hand-written ledger does not fix this: it goes stale the moment a session dies
+mid-run, and the next reader believes a claim nobody is honouring. A lease
+does:
+
+    rotas hello                                  sign in, get a core range
+    rotas acquire gpu --mem 0.5 --minutes 90 --why "retrain the ablation arms"
+    rotas release
+    rotas status                                 the ledger, reconciled
+
+Every claim carries an expiry and the pid that made it, so nobody has to
+remember to release one. A session that crashes or is closed loses its claim
+by itself. Every command reconciles the ledger against the process table and
+the card before printing anything, so a stale record is retired by the next
+reader instead of being believed.
+
+Attribution is exact: walk /proc from a compute pid up to its
+agent ancestor and read the pane id out of that process's environment. That
+names the terminal pane, which names the session.
+
+State lives under ~/.local/state/rotas, one file per party and one per claim,
+so two sessions never write the same path. Stdlib only, no daemon.
+"""
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta
+
+# ------------------------------------------------------------------ POLICY --
+# The control panel. Everything below it is machinery.
+#
+# Memory caps are enforceable; compute is not (no MIG on consumer cards, no
+# MPS under WSL2): concurrent kernels time-slice and every party slows down.
+# The card is therefore shared by windows of time, and a sustained
+# job holds it alone.
+
+AGENTS = {"claude", "codex", "gemini", "cursor", "aider", "goose", "amp",
+          "droid", "opencode"}       # /proc comm names recognised as a session
+PANE_VARS = ("HERDR_PANE_ID", "TMUX_PANE", "WEZTERM_PANE", "KITTY_WINDOW_ID")
+
+CORES = os.cpu_count() or 8
+MIN_CORES = 2                  # below this a range is not worth pinning to
+SUSTAINED_MINUTES = 5          # above this, a job holds the card exclusively
+LIGHT_MEM = 0.25               # short jobs may overlap only below this cap
+GPU_CAP_DAY = 0.80             # the card usually drives a desktop too
+GPU_CAP_NIGHT = 0.90
+DAY_HOURS = range(7, 23)
+RAM_FLOOR_GIB = 6.0            # the OOM killer shoots the largest process
+DISPLAY_BASELINE_MIB = 2500    # the desktop's own share of the card
+MAX_MINUTES = 12 * 60
+# 2Do: multiple GPUs. Everything below reads card 0 only.
+
+STATE = os.environ.get("ROTAS_STATE") or os.path.expanduser("~/.local/state/rotas")
+PARTIES = os.path.join(STATE, "parties")
+CLAIMS = os.path.join(STATE, "gpu")
+REQUESTS = os.path.join(STATE, "requests")
+HISTORY = os.path.join(STATE, "history")
+LOG = os.path.join(STATE, "log.jsonl")
+LOCK = os.path.join(STATE, ".lock")
+MODE_FILE = os.path.join(STATE, "mode")
+
+MODES = ("auto", "manual")
+
+
+def now():
+    return datetime.now().replace(microsecond=0)
+
+
+def iso(dt):
+    return dt.isoformat(sep=" ")
+
+
+def parse(s):
+    return datetime.fromisoformat(s) if s else None
+
+
+def die(msg, code=1):
+    print(f"rotas: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def mode():
+    # auto: policy decides, the guard blocks, cores are assigned on sign-in.
+    # manual: the operator decides. Nothing is blocked and nothing is
+    # auto-granted; an acquire becomes a request answered with `rotas grant`.
+    try:
+        with open(MODE_FILE) as fh:
+            value = fh.read().strip()
+        return value if value in MODES else "auto"
+    except OSError:
+        return "auto"
+
+
+def is_manual():
+    return mode() == "manual"
+
+
+# ----------------------------------------------------------- PROCESS TABLE --
+# The ground truth. Liveness is derived from here on every read, never
+# promised by a heartbeat: an idle session between turns writes nothing, and
+# a daemon would be one more thing to wedge.
+
+def proc_stat(pid):
+    """comm, ppid and start time for a pid, or None if it is gone.
+
+    The start time guards against pid reuse: a claim inherited by a stranger
+    is worse than no claim. Every liveness check pairs the pid with the start
+    time recorded when the claim was made.
+    """
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    comm = raw[raw.index("(") + 1:raw.rindex(")")]
+    rest = raw[raw.rindex(")") + 2:].split()
+    return {"comm": comm, "ppid": int(rest[1]), "start": int(rest[19])}
+
+
+def alive(pid, start = None):
+    st = proc_stat(pid) if pid else None
+    if not st:
+        return False
+    return start is None or st["start"] == start
+
+
+def ancestry(pid):
+    chain, seen = [], set()
+    while pid and pid > 1 and pid not in seen:
+        seen.add(pid)
+        st = proc_stat(pid)
+        if not st:
+            break
+        chain.append((pid, st["comm"]))
+        pid = st["ppid"]
+    return chain
+
+
+def environ_of(pid):
+    try:
+        with open(f"/proc/{pid}/environ") as fh:
+            raw = fh.read()
+    except OSError:
+        return {}
+    return dict(kv.split("=", 1) for kv in raw.split("\0") if "=" in kv)
+
+
+def session_of(pid):
+    """The agent session a pid belongs to: (session_pid, start, pane, cwd).
+
+    This is what makes an undeclared job attributable: the multiplexer pane id
+    sits in the agent process's environment, so the pane is read off the
+    session itself rather than guessed from a working directory.
+
+    A pid with no agent ancestor anchors to its session leader instead, so a
+    human at a bare shell gets a working identity too.
+    """
+    anchor = None
+    for candidate, comm in ancestry(pid):
+        if comm in AGENTS:
+            anchor = candidate
+            break
+    if anchor is None:
+        try:
+            anchor = os.getsid(pid)
+        except OSError:
+            return None, None, None, None
+    st = proc_stat(anchor)
+    if not st:
+        return None, None, None, None
+    env = environ_of(anchor)
+    pane = next((env[v] for v in PANE_VARS if env.get(v)), None)
+    try:
+        cwd = os.readlink(f"/proc/{anchor}/cwd")
+    except OSError:
+        cwd = None
+    return anchor, st["start"], pane, cwd
+
+
+# --------------------------------------------------------------- THE CARD --
+def nvidia(query, kind = "gpu"):
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    flag = "--query-gpu" if kind == "gpu" else "--query-compute-apps"
+    try:
+        out = subprocess.run([exe, f"{flag}={query}", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+
+
+def gpu_state():
+    """Used MiB, total, utilisation, and the pids the driver will admit to.
+
+    Under WSL2 the per-process memory column reads [N/A], so the pids are all
+    that comes back. Still enough to attribute, which is why they are returned
+    whole rather than apportioned.
+    """
+    rows = nvidia("memory.used,memory.total,utilization.gpu")
+    used = total = util = None
+    if rows:
+        parts = [p.strip() for p in rows[0].split(",")]
+        nums = [int(re.sub(r"[^0-9]", "", p) or 0) for p in parts]
+        used, total, util = (nums + [0, 0, 0])[:3]
+    pids = []
+    for row in nvidia("pid", kind="apps"):
+        digits = re.sub(r"[^0-9]", "", row.split(",")[0])
+        if digits:
+            pids.append(int(digits))
+    return {"used": used, "total": total, "util": util, "pids": pids}
+
+
+def ram_available_gib():
+    # MemAvailable rather than MemFree: the kernel reclaims cache on demand
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1048576.0
+    except OSError:
+        pass
+    return None
+
+
+def loadavg():
+    try:
+        with open("/proc/loadavg") as fh:
+            return float(fh.read().split()[0])
+    except OSError:
+        return None
+
+
+def gpu_cap():
+    return GPU_CAP_DAY if now().hour in DAY_HOURS else GPU_CAP_NIGHT
+
+
+# ------------------------------------------------------------------- STORE --
+# One file per party and one per claim: the common case needs no lock at all.
+# The flock is taken only around the decide-and-write of an acquire, the one
+# place two sessions could both conclude the card is free.
+
+def slugify(name):
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-") or "party"
+
+
+def safe_remove(path):
+    """Remove a state file, tolerating a concurrent reader having won.
+
+    Every command reconciles before it prints, so two simultaneous status
+    calls race to retire the same expired claim. Losing the remove race is
+    success: the record is gone either way. Reproduced with eight concurrent
+    readers before this guard existed; three of them crashed.
+    """
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, rec):
+    # write beside the target, then rename over it: a reader must never see
+    # half a record, and rename is atomic on a real filesystem
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(rec, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def read_dir(path):
+    out = {}
+    for name in sorted(glob.glob(os.path.join(path, "*.json"))):
+        rec = read_json(name)
+        if rec:
+            out[os.path.splitext(os.path.basename(name))[0]] = rec
+    return out
+
+
+class held:
+    def __enter__(self):
+        os.makedirs(STATE, exist_ok=True)
+        self.fh = open(LOCK, "w")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fh, fcntl.LOCK_UN)
+        self.fh.close()
+
+
+def log(party, event):
+    os.makedirs(STATE, exist_ok=True)
+    line = json.dumps({"at": iso(now()), "party": party, "event": event})
+    with open(LOG, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.write(line + "\n")
+        fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------- IDENTITY --
+def whoami():
+    """This session as the ledger knows it, derived afresh on every call."""
+    pid, start, pane, cwd = session_of(os.getpid())
+    project = cwd or os.getcwd()
+    name = os.path.basename(project.rstrip("/")) or "unknown"
+    return {"party": name, "slug": slugify(name), "pane": pane,
+            "project": project, "session_pid": pid, "session_start": start}
+
+
+def display(rec):
+    return rec.get("display") or rec.get("party") or rec.get("slug")
+
+
+def gpu_capable(project):
+    """Can this project reach the card at all, or is its stack CPU-only?
+
+    Checked at sign-in so the guard can stay silent for sessions that could
+    not take the card if they tried. Venvs often sit one level below the
+    session's cwd, hence the second level. A false negative silences the
+    guard for a session that can reach the card, so the guard's explicit
+    markers remain the backstop for whatever this misses.
+    """
+    roots = []
+    for pattern in (".venv", "venv", "env", "envs/*", ".conda/envs/*",
+                    "*/.venv", "*/venv", "*/envs/*"):
+        roots += glob.glob(os.path.join(project, pattern))
+    for root in roots:
+        for site in glob.glob(os.path.join(root, "lib", "python*", "site-packages")):
+            if glob.glob(os.path.join(site, "nvidia*")) or \
+               glob.glob(os.path.join(site, "*cuda*")):
+                return True
+    return False
+
+
+# --------------------------------------------------------------- RECONCILE --
+def reconcile():
+    """Retire what the operating system says is no longer true.
+
+    Three independent checks, each catching what the others miss: (1) an
+    expiry catches a job that quietly finished, (2) a dead session pid catches
+    a crash or a closed pane mid-run, (3) the job's own pid catches work that
+    ended early. Runs before every print and every decision.
+    """
+    retired = []
+    for slug, rec in read_dir(CLAIMS).items():
+        why = None
+        if parse(rec.get("expires")) and now() > parse(rec["expires"]):
+            why = "expired"
+        elif not alive(rec.get("session_pid"), rec.get("session_start")):
+            why = "session gone"
+        elif rec.get("pid") and not alive(rec["pid"], rec.get("pid_start")):
+            why = "job finished"
+        if why:
+            close_claim(rec, why)
+            retired.append((display(rec), why))
+
+    for slug, rec in read_dir(REQUESTS).items():
+        if not alive(rec.get("session_pid"), rec.get("session_start")):
+            safe_remove(os.path.join(REQUESTS, f"{slug}.json"))
+
+    for slug, rec in read_dir(PARTIES).items():
+        if not alive(rec.get("session_pid"), rec.get("session_start")):
+            if not safe_remove(os.path.join(PARTIES, f"{slug}.json")):
+                continue
+            log(display(rec), "signed out (session gone)")
+            retired.append((display(rec), "session gone"))
+    return retired
+
+
+def close_claim(rec, why):
+    if not safe_remove(os.path.join(CLAIMS, f"{rec['slug']}.json")):
+        return          # another reconciler retired it first and wrote the history row
+    record_history(rec, why)
+    log(display(rec), f"gpu released ({why})")
+
+
+def record_history(rec, why):
+    # declared against actual, so the next estimate can beat a guess
+    granted = parse(rec.get("granted"))
+    if not granted:
+        return
+    actual = (now() - granted).total_seconds() / 60.0
+    os.makedirs(HISTORY, exist_ok=True)
+    with open(os.path.join(HISTORY, f"{rec['slug']}.jsonl"), "a") as fh:
+        fh.write(json.dumps({"at": iso(now()), "declared": rec.get("minutes"),
+                             "actual": round(actual, 1), "why": rec.get("why"),
+                             "ended": why}) + "\n")
+
+
+def calibration(slug):
+    """Median overrun ratio of the last five runs, or None."""
+    ratios = []
+    try:
+        with open(os.path.join(HISTORY, f"{slug}.jsonl")) as fh:
+            rows = [json.loads(ln) for ln in fh if ln.strip()]
+    except (OSError, ValueError):
+        return None
+    for row in rows[-5:]:
+        if row.get("declared") and row.get("actual") is not None:
+            ratios.append(row["actual"] / row["declared"])
+    if not ratios:
+        return None
+    ratios.sort()
+    return ratios[len(ratios) // 2]
+
+
+def disagreements(claims, gpu):
+    """Where the ledger and the card tell different stories.
+
+    Both directions matter: a claim over an idle card is somebody who finished
+    and moved on; a busy card with no claim is the failure this tool exists to
+    make visible. The card is never at zero when it drives a desktop, so
+    nothing below the display baseline is shouted about: crying wolf teaches
+    everyone to ignore the word UNDECLARED.
+    """
+    out = []
+    used, util = gpu.get("used") or 0, gpu.get("util") or 0
+    by_pid = bool(gpu.get("pids"))
+    busy = by_pid or used > DISPLAY_BASELINE_MIB or util > 40
+    if claims and not busy:
+        out.append("CLAIMED BUT IDLE: the card is quiet; a holder has probably "
+                   "finished. `rotas release` when done.")
+    if busy and not claims:
+        for line in attribution(gpu):
+            out.append("UNDECLARED: " + line)
+        if not by_pid:
+            out.append(f"UNDECLARED: {used} MiB held at {util}% with nothing "
+                       f"claimed and no pid named. Likely a host-side process "
+                       f"this kernel cannot see.")
+    return out
+
+
+def attribution(gpu = None):
+    gpu = gpu or gpu_state()
+    known = {rec.get("session_pid"): display(rec)
+             for rec in read_dir(PARTIES).values()}
+    out = []
+    for pid in gpu.get("pids", []):
+        spid, _, pane, cwd = session_of(pid)
+        try:
+            with open(f"/proc/{pid}/cmdline") as fh:
+                cmd = " ".join(fh.read().split("\0")).strip()[:70]
+        except OSError:
+            cmd = "?"
+        who = known.get(spid) or "not signed in"
+        out.append(f"pid {pid} ({cmd}): pane {pane or '?'}, {cwd or '?'}, "
+                   f"party {who}")
+    return out
+
+
+# ------------------------------------------------------------------- CORES --
+def core_pool(n):
+    """Contiguous ranges narrow enough that n parties get one each.
+
+    A fixed pool runs out, and handing late arrivals a shared leftover range
+    stacks them onto the same cores while others sit idle. Widths follow the
+    party count instead: five parties on twenty cores get four each, seven get
+    two. Below MIN_CORES a range is not worth pinning to, so past that point
+    ranges are shared and the sharing is named out loud.
+    """
+    width = max(MIN_CORES, CORES // max(1, n))
+    out, start = [], 0
+    while start < CORES:
+        end = min(start + width, CORES) - 1
+        if CORES - (end + 1) < MIN_CORES:      # never leave an unusable stub
+            end = CORES - 1
+        out.append(f"{start}-{end}")
+        start = end + 1
+    return out
+
+
+def quietest_range(parties):
+    pool = core_pool(len(parties) + 1)
+    taken = [p.get("cores") for p in parties.values()]
+    return min(pool, key=lambda c: (taken.count(c), pool.index(c)))
+
+
+def cotenants(rec, parties):
+    return sorted(display(p) for s, p in parties.items()
+                  if p.get("cores") == rec.get("cores") and s != rec.get("slug"))
+
+
+# ---------------------------------------------------------------- COMMANDS --
+def find_party(name):
+    parties = read_dir(PARTIES)
+    if name in parties:
+        return name, parties[name]
+    for slug, rec in parties.items():
+        if name.lower() in (str(display(rec)).lower(), str(rec.get("party")).lower(),
+                            str(rec.get("pane")).lower()):
+            return slug, rec
+    die(f"no signed-in party '{name}' "
+        f"(have: {', '.join(sorted(parties)) or 'none'})")
+
+
+def recheck(rec):
+    # re-derived on every sign-in: the venv tree
+    # changes, and a capability cached from before a CUDA install silences
+    # the guard for a session that can now take the card
+    if rec.get("gpu_override") is not None:
+        rec["gpu_capable"] = rec["gpu_override"]
+    else:
+        rec["gpu_capable"] = gpu_capable(rec.get("project") or "")
+    return rec
+
+
+def cmd_hello(args):
+    reconcile()
+    me = whoami()
+    path = os.path.join(PARTIES, f"{me['slug']}.json")
+    rec = read_json(path) or {}
+    parties = read_dir(PARTIES)
+
+    # a session that signed in before its pane was named is known by its cwd;
+    # identity is the session process, so adopt the older record
+    # rather than minting a twin
+    if not rec:
+        for slug, other in parties.items():
+            if other.get("session_pid") == me["session_pid"] and slug != me["slug"]:
+                rec = other
+                safe_remove(os.path.join(PARTIES, f"{slug}.json"))
+                log(me["party"], f"renamed from '{slug}'")
+                break
+
+    is_fresh = not rec
+    if is_fresh:
+        rec = dict(me)
+        rec["cores"] = None if is_manual() else quietest_range(parties)
+        rec["signed_in"] = iso(now())
+    else:
+        rec.update({k: v for k, v in me.items() if v})
+    if args.gpu is not None:
+        rec["gpu_override"] = args.gpu == "yes"
+    if getattr(args, "display", None):
+        rec["display"] = args.display
+    recheck(rec)
+    write_json(path, rec)
+    if is_fresh:
+        log(me["party"], f"signed in ({rec['cores']}, "
+                         f"gpu_capable={rec['gpu_capable']})")
+
+    others = [p for s, p in read_dir(PARTIES).items() if s != me["slug"]]
+    mates = cotenants(rec, read_dir(PARTIES))
+    if not rec.get("cores"):
+        cores = "cores unassigned (manual mode: the operator allocates)"
+    else:
+        share = f" (SHARED with {', '.join(mates)})" if mates else " (yours alone)"
+        cores = f"cores {rec['cores']}{share}"
+    print(f"you are '{display(rec)}' on {me['pane'] or 'no pane'}; {cores}; "
+          f"{'can' if rec['gpu_capable'] else 'cannot'} reach the GPU "
+          f"[mode: {mode()}]")
+    if not others:
+        print("you are the only session on this box; nothing to coordinate")
+        return 0
+    print(f"{len(others)} other session(s) here; `rotas status` before "
+          f"anything heavy:")
+    for other in others:
+        print(f"  {display(other):22} cores {str(other.get('cores')):6} "
+              f"{other.get('project', '')}")
+    return 0
+
+
+def cmd_status(args):
+    retired = reconcile()
+    claims, parties = read_dir(CLAIMS), read_dir(PARTIES)
+    gpu, ram, load = gpu_state(), ram_available_gib(), loadavg()
+
+    if args.json:
+        print(json.dumps({"mode": mode(), "claims": claims, "parties": parties,
+                          "requests": read_dir(REQUESTS), "gpu": gpu,
+                          "ram_available_gib": ram, "loadavg": load,
+                          "cap": gpu_cap(), "pool": core_pool(len(parties)),
+                          "guard": guard_tail(),
+                          "disagreements": disagreements(claims, gpu)},
+                         indent=2, sort_keys=True))
+        return 0
+
+    print(f"mode  {mode().upper()}"
+          + ("  (the operator allocates; nothing is blocked or auto-granted)"
+             if is_manual() else ""))
+    card = (f"GPU {gpu['used']} / {gpu['total']} MiB at {gpu['util']}%"
+            if gpu.get("total") else "GPU none detected")
+    ram_s = f"{ram:.1f}" if ram is not None else "?"
+    print(f"box   load {loadavg()}   RAM {ram_s} GiB available   {card}   "
+          f"cap now {gpu_cap():.2f}")
+    print()
+    print("parties")
+    if not parties:
+        print("  none signed in")
+    for rec in parties.values():
+        print(f"  {display(rec):22} cores {str(rec.get('cores')):6} "
+              f"gpu={'yes' if rec.get('gpu_capable') else 'no ':3} "
+              f"{rec.get('project', '')}")
+    reqs = read_dir(REQUESTS)
+    if reqs:
+        print()
+        print("pending requests (manual mode)")
+        for rec in reqs.values():
+            print(f"  {display(rec):22} mem {rec['mem']:.2f}  "
+                  f"{rec['minutes']:>4} min  {rec.get('why', '')}")
+    print()
+    print("gpu claims")
+    if not claims:
+        print("  none; the card is unclaimed")
+    for rec in claims.values():
+        left = parse(rec["expires"]) - now()
+        print(f"  {display(rec):22} mem {rec['mem']:.2f}  "
+              f"{int(left.total_seconds() // 60):>4} min left  {rec.get('why', '')}")
+    if retired:
+        print()
+        for party, why in retired:
+            print(f"  retired: {party} ({why})")
+    for line in disagreements(claims, gpu):
+        print(f"\n  {line}")
+    return 0
+
+
+def cmd_acquire(args):
+    reconcile()
+    me = whoami()
+    if not os.path.exists(os.path.join(PARTIES, f"{me['slug']}.json")):
+        cmd_hello(argparse.Namespace(gpu=None, display=None))
+    minutes = min(args.minutes, MAX_MINUTES)
+
+    if is_manual():
+        rec = dict(me)
+        rec.update({"mem": args.mem, "minutes": minutes, "why": args.why,
+                    "ram": args.ram, "asked": iso(now())})
+        write_json(os.path.join(REQUESTS, f"{me['slug']}.json"), rec)
+        log(me["party"], f"gpu REQUESTED mem={args.mem} for {minutes} min: "
+                         f"{args.why}")
+        print("PENDING  manual mode: the operator allocates the card by hand.")
+        print("         Your request is recorded. Do not start a sustained GPU "
+              "job until it is granted; `rotas status` shows when it is.")
+        return 4
+
+    with held():
+        reconcile()
+        claims = read_dir(CLAIMS)
+        mine = claims.pop(me["slug"], None)
+        if mine:
+            print(f"you already hold the card until {mine['expires']}; "
+                  f"`rotas renew` extends")
+            return 0
+
+        is_sustained = minutes > SUSTAINED_MINUTES
+        total = sum(c["mem"] for c in claims.values()) + args.mem
+        cap = gpu_cap()
+
+        # one sustained job at a time: the card is shared by windows, not
+        # percentages. Two genuinely short, small jobs can overlap unnoticed.
+        if claims and (is_sustained or any(c["minutes"] > SUSTAINED_MINUTES
+                                           for c in claims.values())):
+            holder = sorted(claims.values(), key=lambda c: c["expires"])[0]
+            print(f"DENIED  held by {display(holder)} until {holder['expires']}"
+                  f" ({holder.get('why') or 'no reason given'})")
+            print(f"        retry after then, or run on CPU. `rotas status` "
+                  f"for the whole picture.")
+            return 3
+        if claims and args.mem > LIGHT_MEM:
+            print(f"DENIED  the card is shared with {len(claims)} short "
+                  f"job(s); only caps up to {LIGHT_MEM} may overlap")
+            return 3
+        if total > cap:
+            print(f"DENIED  caps would sum to {total:.2f}, over the {cap:.2f} "
+                  f"ceiling; the display stack needs the rest")
+            return 3
+        ram = ram_available_gib()
+        if args.ram and ram is not None and ram - args.ram < RAM_FLOOR_GIB:
+            print(f"DENIED  {ram:.1f} GiB available; taking {args.ram:.1f} "
+                  f"would breach the {RAM_FLOOR_GIB:.0f} GiB floor the OOM "
+                  f"killer enforces for you")
+            return 3
+
+        rec = dict(me)
+        rec.update({"mem": args.mem, "minutes": minutes, "why": args.why,
+                    "ram": args.ram, "preemptible": args.preemptible,
+                    "checkpoint": args.checkpoint, "granted": iso(now()),
+                    "expires": iso(now() + timedelta(minutes=minutes)),
+                    "pid": args.pid, "pid_start": None})
+        if args.pid:
+            st = proc_stat(args.pid)
+            rec["pid_start"] = st["start"] if st else None
+        write_json(os.path.join(CLAIMS, f"{me['slug']}.json"), rec)
+        log(me["party"], f"gpu acquired mem={args.mem} for {minutes} min: "
+                         f"{args.why}")
+
+    print(f"GRANTED  {display(rec)}  mem {args.mem:.2f}  until {rec['expires']}")
+    print(f"         cap yourself: JAX XLA_PYTHON_CLIENT_MEM_FRACTION={args.mem}"
+          f" (and PREALLOCATE=false); "
+          f"torch.cuda.set_per_process_memory_fraction({args.mem})")
+    ratio = calibration(me["slug"])
+    if ratio and ratio > 1.5:
+        print(f"         note: your last runs took {ratio:.1f}x what you "
+              f"declared. The lease expires on the declared figure.")
+    return 0
+
+
+def cmd_renew(args):
+    reconcile()
+    me = whoami()
+    path = os.path.join(CLAIMS, f"{me['slug']}.json")
+    rec = read_json(path)
+    if not rec:
+        die("you hold no claim; `rotas acquire gpu ...` first")
+    rec["expires"] = iso(now() + timedelta(minutes=min(args.minutes, MAX_MINUTES)))
+    rec["renewals"] = rec.get("renewals", 0) + 1
+    write_json(path, rec)
+    log(display(rec), f"gpu renewed to {rec['expires']}")
+    print(f"renewed until {rec['expires']}")
+    return 0
+
+
+def cmd_release(args):
+    reconcile()
+    me = whoami()
+    rec = read_json(os.path.join(CLAIMS, f"{me['slug']}.json"))
+    if not rec:
+        print("you hold no claim")
+        return 0
+    held_min = (now() - parse(rec["granted"])).total_seconds() / 60
+    close_claim(rec, args.note or "released")
+    print(f"released; held {held_min:.0f} min against {rec['minutes']} declared")
+    return 0
+
+
+def cmd_bye(args):
+    reconcile()
+    me = whoami()
+    rec = read_json(os.path.join(CLAIMS, f"{me['slug']}.json"))
+    if rec:
+        close_claim(rec, "signed out")
+    safe_remove(os.path.join(PARTIES, f"{me['slug']}.json"))
+    log(me["party"], "signed out")
+    print(f"{me['party']} signed out")
+    return 0
+
+
+def cmd_who(args):
+    reconcile()
+    lines = attribution()
+    print("\n".join(lines) if lines else
+          "the driver names no compute process on the card")
+    return 0
+
+
+def cmd_check(args):
+    # for hooks and scripts: non-zero when the ledger and the card disagree
+    reconcile()
+    lines = disagreements(read_dir(CLAIMS), gpu_state())
+    for line in lines:
+        print(line)
+    return 1 if lines else 0
+
+
+def cmd_holds(args):
+    reconcile()
+    me = whoami()
+    rec = read_json(os.path.join(CLAIMS, f"{me['slug']}.json"))
+    if rec:
+        print(f"{rec['mem']:.2f} until {rec['expires']}")
+        return 0
+    return 1
+
+
+def cmd_mode(args):
+    if not args.set:
+        print(mode())
+        return 0
+    os.makedirs(STATE, exist_ok=True)
+    with open(MODE_FILE, "w") as fh:
+        fh.write(args.set)
+    log("operator", f"mode set to {args.set}")
+    if args.set == "manual":
+        print("manual: nothing is blocked and nothing is auto-granted; "
+              "`acquire` becomes a request answered with `rotas grant <party>`")
+    else:
+        print("auto: policy decides, the guard blocks unleased GPU work, "
+              "cores are assigned on sign-in")
+    return 0
+
+
+def cmd_requests(args):
+    reconcile()
+    reqs = read_dir(REQUESTS)
+    if not reqs:
+        print("no pending requests")
+        return 0
+    for rec in reqs.values():
+        print(f"  {display(rec):22} mem {rec['mem']:.2f}  {rec['minutes']:>4} "
+              f"min  asked {rec['asked']}  {rec.get('why', '')}")
+    return 0
+
+
+def cmd_grant(args):
+    # the operator's side of manual mode. Bypasses admission on purpose:
+    # overruling the policy is what granting by hand is for. The caps still
+    # get written down, so everything else behaves normally once the claim
+    # exists.
+    reconcile()
+    slug, party = find_party(args.party)
+    req = read_json(os.path.join(REQUESTS, f"{slug}.json")) or {}
+    mem = args.mem if args.mem is not None else req.get("mem", 0.5)
+    minutes = args.minutes if args.minutes is not None else req.get("minutes", 60)
+    rec = dict(party)
+    rec.update({"mem": mem, "minutes": minutes,
+                "why": args.why or req.get("why", "granted by hand"),
+                "granted": iso(now()), "granted_by": "operator",
+                "expires": iso(now() + timedelta(minutes=minutes)),
+                "pid": None, "pid_start": None, "preemptible": False,
+                "checkpoint": 0, "ram": req.get("ram", 0.0)})
+    write_json(os.path.join(CLAIMS, f"{slug}.json"), rec)
+    safe_remove(os.path.join(REQUESTS, f"{slug}.json"))
+    log(display(rec), f"gpu GRANTED by hand: mem={mem} for {minutes} min")
+    print(f"granted {display(rec)} mem {mem:.2f} until {rec['expires']}")
+    return 0
+
+
+def cmd_refuse(args):
+    reconcile()
+    slug, party = find_party(args.party)
+    if not safe_remove(os.path.join(REQUESTS, f"{slug}.json")):
+        print(f"{display(party)} has no pending request")
+        return 0
+    log(display(party), f"gpu request refused: {args.note or 'no reason given'}")
+    print(f"refused {display(party)}'s request")
+    return 0
+
+
+def cmd_revoke(args):
+    reconcile()
+    slug, party = find_party(args.party)
+    rec = read_json(os.path.join(CLAIMS, f"{slug}.json"))
+    if not rec:
+        print(f"{display(party)} holds no claim")
+        return 0
+    close_claim(rec, args.note or "revoked by operator")
+    print(f"revoked {display(party)}'s claim")
+    return 0
+
+
+def cmd_cores(args):
+    # validated here as well as in whatever UI drives this: the range is echoed
+    # back to the party as `taskset -c` advice, and taskset does not forgive
+    m = re.fullmatch(r"(\d+)(?:-(\d+))?", args.range.strip())
+    if not m:
+        die(f"'{args.range}' is not a core range; write 0-3 or a single core")
+    lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+    if lo > hi or hi >= CORES:
+        die(f"'{args.range}' is out of order or beyond this box's 0-{CORES - 1}")
+    reconcile()
+    slug, rec = find_party(args.party)
+    before = rec.get("cores")
+    rec["cores"] = args.range
+    rec["cores_by"] = "operator"
+    write_json(os.path.join(PARTIES, f"{slug}.json"), rec)
+    log(display(rec), f"cores {before} to {args.range} (by operator)")
+    print(f"{display(rec)}: cores {before} -> {args.range}")
+    return 0
+
+
+def cmd_rebalance(args):
+    reconcile()
+    parties = read_dir(PARTIES)
+    pool = core_pool(len(parties))
+    assigned = {}
+    for slug, rec in sorted(parties.items(),
+                            key=lambda kv: kv[1].get("signed_in", "")):
+        before = rec.get("cores")
+        taken = [p.get("cores") for p in assigned.values()]
+        rec["cores"] = min(pool, key=lambda c: (taken.count(c), pool.index(c)))
+        assigned[slug] = rec
+        write_json(os.path.join(PARTIES, f"{slug}.json"), rec)
+        if before != rec["cores"]:
+            log(display(rec), f"cores {before} to {rec['cores']}")
+            print(f"  {display(rec):22} {before} -> {rec['cores']}")
+    crowd = {}
+    for rec in assigned.values():
+        crowd.setdefault(rec["cores"], []).append(display(rec))
+    for cores, who in sorted(crowd.items()):
+        if len(who) > 1:
+            print(f"  SHARED: {cores} held by {', '.join(sorted(who))}")
+    print(f"{len(assigned)} parties over {len(pool)} ranges")
+    return 0
+
+
+def cmd_recheck(args):
+    reconcile()
+    for slug, rec in read_dir(PARTIES).items():
+        before = rec.get("gpu_capable")
+        recheck(rec)
+        write_json(os.path.join(PARTIES, f"{slug}.json"), rec)
+        if before != rec["gpu_capable"]:
+            log(display(rec), f"gpu_capable corrected {before} to "
+                              f"{rec['gpu_capable']}")
+            print(f"  {display(rec):22} gpu_capable {before} -> "
+                  f"{rec['gpu_capable']}")
+    print("capability rechecked for every signed-in party")
+    return 0
+
+
+def guard_tail(n = 20):
+    # a block is the one thing that happens to a session unseen, so it is the
+    # one thing a dashboard must be able to show
+    try:
+        with open(os.path.join(STATE, "guard.jsonl")) as fh:
+            rows = [json.loads(ln) for ln in fh if ln.strip()]
+    except (OSError, ValueError):
+        return []
+    return rows[-n:]
+
+
+def cmd_render(args):
+    """Rewrite the generated block of a coordination note.
+
+    Prose about intent is worth a human's judgement and stays hand-written; a
+    hand-maintained live table is stale the moment a pane closes. So the live
+    state is generated between markers and never edited by hand.
+    """
+    reconcile()
+    if not os.path.exists(args.file):
+        die(f"no such file: {args.file}")
+    with open(args.file) as fh:
+        text = fh.read()
+    begin, end = "<!-- rotas:begin -->", "<!-- rotas:end -->"
+    if begin not in text or end not in text:
+        die(f"{args.file} has no {begin} / {end} markers")
+    head, rest = text.split(begin, 1)
+    _, tail = rest.split(end, 1)
+    with open(args.file, "w") as fh:
+        fh.write(head + begin + "\n" + rendered() + end + tail)
+    print(f"rendered live state into {args.file}")
+    return 0
+
+
+def rendered():
+    claims, parties = read_dir(CLAIMS), read_dir(PARTIES)
+    gpu, ram, load = gpu_state(), ram_available_gib(), loadavg()
+    card = (f"GPU {gpu['used']} / {gpu['total']} MiB at {gpu['util']}%"
+            if gpu.get("total") else "GPU none detected")
+    ram_s = f"{ram:.1f}" if ram is not None else "?"
+    out = [f"*Generated by `rotas render` at {iso(now())}. Do not edit: "
+           f"anything written here by hand is overwritten, and anything stale "
+           f"is retired rather than believed.*", ""]
+    out.append(f"**Box.** load {load}, RAM {ram_s} GiB available, {card}, "
+               f"cap in force {gpu_cap():.2f}.")
+    out += ["", "| Party | Pane | Cores | Can reach GPU | Signed in |",
+            "|---|---|---|---|---|"]
+    if not parties:
+        out.append("| *nobody signed in* | | | | |")
+    for rec in parties.values():
+        out.append(f"| `{display(rec)}` | {rec.get('pane') or '-'} | "
+                   f"{rec.get('cores') or '-'} | "
+                   f"{'yes' if rec.get('gpu_capable') else 'no'} | "
+                   f"{rec.get('signed_in', '?')} |")
+    out += ["", "| GPU claim | Cap | Expires | Why |", "|---|---|---|---|"]
+    if not claims:
+        out.append("| *the card is unclaimed* | | | |")
+    for rec in claims.values():
+        out.append(f"| `{display(rec)}` | {rec['mem']:.2f} | {rec['expires']} "
+                   f"| {rec.get('why', '')} |")
+    lines = disagreements(claims, gpu)
+    if lines:
+        out += [""] + [f"- **{ln}**" for ln in lines]
+    return "\n".join(out) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="rotas",
+                                 description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("hello", help="sign in; get a core range; see the box")
+    p.add_argument("--gpu", choices=["yes", "no"],
+                   help="override GPU capability detection for this project")
+    p.add_argument("--as", dest="display", metavar="NAME",
+                   help="what to call you in the ledger")
+    p.set_defaults(fn=cmd_hello)
+
+    p = sub.add_parser("status", help="the ledger, reconciled against the OS")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("acquire", help="ask for the card")
+    p.add_argument("resource", choices=["gpu"])
+    p.add_argument("--mem", type=float, required=True,
+                   help="memory fraction you will cap yourself at")
+    p.add_argument("--minutes", type=int, required=True,
+                   help="how long you need it; the lease expires on this")
+    p.add_argument("--why", default="", help="one line, for the other parties")
+    p.add_argument("--ram", type=float, default=0.0, help="working set, GiB")
+    p.add_argument("--pid", type=int, help="the job's pid, if already running")
+    p.add_argument("--preemptible", action="store_true")
+    p.add_argument("--checkpoint", type=int, default=0,
+                   help="minutes between checkpoints, if preemptible")
+    p.set_defaults(fn=cmd_acquire)
+
+    p = sub.add_parser("renew", help="extend your claim")
+    p.add_argument("--minutes", type=int, required=True)
+    p.set_defaults(fn=cmd_renew)
+
+    p = sub.add_parser("release", help="give the card back")
+    p.add_argument("--note", default="")
+    p.set_defaults(fn=cmd_release)
+
+    p = sub.add_parser("mode", help="auto (policy decides) or manual (you do)")
+    p.add_argument("set", nargs="?", choices=list(MODES))
+    p.set_defaults(fn=cmd_mode)
+
+    sub.add_parser("requests", help="pending requests (manual mode)").set_defaults(fn=cmd_requests)
+
+    p = sub.add_parser("grant", help="turn a request into a claim, by hand")
+    p.add_argument("party")
+    p.add_argument("--mem", type=float)
+    p.add_argument("--minutes", type=int)
+    p.add_argument("--why", default="")
+    p.set_defaults(fn=cmd_grant)
+
+    p = sub.add_parser("refuse", help="reject a pending request")
+    p.add_argument("party")
+    p.add_argument("--note", default="")
+    p.set_defaults(fn=cmd_refuse)
+
+    p = sub.add_parser("revoke", help="take the card back from a party")
+    p.add_argument("party")
+    p.add_argument("--note", default="")
+    p.set_defaults(fn=cmd_revoke)
+
+    p = sub.add_parser("cores", help="set a party's core range by hand")
+    p.add_argument("party")
+    p.add_argument("range")
+    p.set_defaults(fn=cmd_cores)
+
+    sub.add_parser("rebalance", help="spread parties evenly over the cores").set_defaults(fn=cmd_rebalance)
+    sub.add_parser("recheck", help="re-derive GPU capability for every party").set_defaults(fn=cmd_recheck)
+    sub.add_parser("who", help="name the session behind each GPU pid").set_defaults(fn=cmd_who)
+    sub.add_parser("check", help="non-zero if ledger and card disagree").set_defaults(fn=cmd_check)
+    sub.add_parser("holds", help="non-zero unless you hold the card").set_defaults(fn=cmd_holds)
+    sub.add_parser("bye", help="sign out").set_defaults(fn=cmd_bye)
+
+    p = sub.add_parser("render", help="regenerate a note's live-state block")
+    p.add_argument("file")
+    p.set_defaults(fn=cmd_render)
+
+    args = ap.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""rotas-guard: the hook that makes the lease protocol real.
+
+A rule in an agent's instructions is advisory, and a session three hours into
+a task forgets advice. This runs as a Claude Code PreToolUse hook on Bash and
+refuses a GPU-shaped command from a session holding no lease: the one failure
+whose cost nobody else can see.
+
+Two commitments keep it from being hated. (1) It does nothing when you are
+alone: fewer than two sessions signed in and it returns at once, so a solo
+session never learns the habit of ignoring warnings. The cost of the protocol
+scales with contention. (2) It does nothing to a session that cannot reach the
+card: capability is recorded at sign-in, and nagging a CPU-only session about
+a resource it cannot touch is pure noise.
+
+The obvious classifier scans the command text for GPU markers, and an early
+version did: it blocked a grep pattern and a commit message for mentioning
+CUDA, firing on talk about the thing rather than the thing itself, which is
+worse than no guard at all. Classification is therefore by the program at
+command position. It still guesses, so ROTAS_SKIP=1 at the front of
+a command runs it regardless, and every decision is recorded so a complaint
+can be checked against evidence rather than recollection.
+
+It fails open on every error path. A broken guard must not stop the work.
+
+Wire it in ~/.claude/settings.json:
+
+    "hooks": {
+      "PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "/path/to/rotas-guard", "timeout": 10}
+      ]}]
+    }
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import sys
+import time
+
+BIN = os.path.dirname(os.path.abspath(__file__))
+WARN_EVERY = 15 * 60           # seconds between advisory reminders per party
+
+# ------------------------------------------------------------- CLASSIFIER --
+SEGMENT = re.compile(r"\|\||&&|[;|&\n]")
+ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+
+PY_EXE = {"python", "python3", "pytest", "tox", "nox", "ipython", "jupyter"}
+RUNNERS = {"uv", "poetry", "pdm", "hatch", "rye"}     # `uv run ...`
+HEAVY_EXE = {"make", "cmake", "ninja", "cargo", "npm", "yarn", "pnpm"}
+WRAPPERS = {"timeout", "nice", "nohup", "taskset", "env", "stdbuf"}
+GPU_VARS = {"CUDA_VISIBLE_DEVICES", "XLA_PYTHON_CLIENT_MEM_FRACTION",
+            "JAX_PLATFORMS", "XLA_FLAGS"}
+GPU_OFF = {"", "-1", "cpu", "none", '""', "''"}       # explicit opt-outs
+
+
+def segments(command):
+    for raw in SEGMENT.split(command):
+        try:
+            tokens = shlex.split(raw)
+        except ValueError:            # unbalanced quotes, e.g. a partial heredoc
+            tokens = raw.split()
+        if tokens:
+            yield tokens
+
+
+def classify(command):
+    """(gpu, python, heavy) for a command line, judged at command position."""
+    gpu = python = heavy = False
+    for tokens in segments(command):
+        env = {}
+        # peel assignments and wrappers in alternation until a real program
+        # surfaces: `taskset -c 0-3 env CUDA_VISIBLE_DEVICES=1 python x.py`
+        # carries its assignment behind two wrappers, and an assignment
+        # swallowed as a wrapper argument is a GPU marker lost
+        changed = True
+        while changed and tokens:
+            changed = False
+            while tokens and ASSIGNMENT.match(tokens[0]):
+                m = ASSIGNMENT.match(tokens.pop(0))
+                env[m.group(1)] = m.group(2).strip("\"'").lower()
+                changed = True
+            if tokens and os.path.basename(tokens[0]) in WRAPPERS:
+                tokens.pop(0)
+                changed = True
+                while tokens and (tokens[0].startswith("-")
+                                  or tokens[0][0].isdigit()):
+                    tokens.pop(0)
+        if not tokens:
+            continue                  # a bare VAR=value runs nothing
+        program = os.path.basename(tokens[0])
+        is_py = program in PY_EXE or (program in RUNNERS and len(tokens) > 1
+                                      and tokens[1] == "run")
+        python = python or is_py
+        heavy = heavy or program in HEAVY_EXE
+        for var, value in env.items():
+            if var in GPU_VARS and value not in GPU_OFF:
+                gpu = True
+        if is_py and any(t in ("--gpu", "--device=gpu", "--device=cuda")
+                         or (t == "--device" and i + 1 < len(tokens)
+                             and tokens[i + 1] in ("gpu", "cuda"))
+                         for i, t in enumerate(tokens)):
+            gpu = True
+    return gpu, python, heavy
+
+
+# ---------------------------------------------------------------- PLUMBING --
+_ROTAS = None
+
+
+def load_rotas():
+    # named loader on purpose: `rotas` has no .py extension, and
+    # spec_from_file_location quietly returns None for that, which behind the
+    # fail-open policy once let this guard allow everything while looking
+    # healthy
+    global _ROTAS
+    if _ROTAS is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "rotaslib", os.path.join(BIN, "rotas"))
+        spec = importlib.util.spec_from_loader("rotaslib", loader)
+        _ROTAS = importlib.util.module_from_spec(spec)
+        loader.exec_module(_ROTAS)
+    return _ROTAS
+
+
+def allow():
+    sys.exit(0)
+
+
+def advise(message):
+    print(json.dumps({
+        "systemMessage": message,
+        "hookSpecificOutput": {"hookEventName": "PreToolUse",
+                               "additionalContext": message},
+    }))
+    sys.exit(0)
+
+
+def deny(reason, command = "", party = ""):
+    record("deny", command, party, reason)
+    # stderr as well: a harness that surfaces the block without its reason
+    # leaves the session guessing why it was stopped
+    print(reason, file=sys.stderr)
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}))
+    sys.exit(0)
+
+
+def record(decision, command, party, reason = ""):
+    try:
+        rotas = load_rotas()
+        path = os.path.join(rotas.STATE, "guard.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # rotate at 512 KiB keeping the tail; this is read on every status
+        try:
+            if os.path.getsize(path) > 512 * 1024:
+                with open(path) as fh:
+                    tail = fh.readlines()[-500:]
+                with open(path + ".tmp", "w") as fh:
+                    fh.writelines(tail)
+                os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+        with open(path, "a") as fh:
+            fh.write(json.dumps({
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"), "decision": decision,
+                "party": party, "command": command[:400], "reason": reason[:200],
+            }) + "\n")
+    except Exception:
+        pass
+
+
+def warn_once(party, message):
+    # throttled: an unthrottled reminder on every call reads as noise within
+    # minutes, and the blocking path inherits the contempt
+    try:
+        rotas = load_rotas()
+        stamp = os.path.join(rotas.STATE, "warned", party or "unsigned")
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        if os.path.exists(stamp) and time.time() - os.path.getmtime(stamp) < WARN_EVERY:
+            return
+        open(stamp, "w").close()
+    except Exception:
+        return
+    advise(message)
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        allow()
+
+    command = ((payload.get("tool_input") or {}).get("command") or "")
+    if not command.strip() or re.match(r"\s*rotas\b", command):
+        allow()
+    if "ROTAS_SKIP=1" in command:
+        allow()
+
+    try:
+        rotas = load_rotas()
+        parties = {slug: rec for slug, rec in rotas.read_dir(rotas.PARTIES).items()
+                   if rotas.alive(rec.get("session_pid"), rec.get("session_start"))}
+    except Exception:
+        allow()
+
+    if len(parties) < 2:
+        allow()
+
+    try:
+        if rotas.is_manual():
+            gpu, python, heavy = classify(command)
+            if gpu or python or heavy:
+                record("allow-manual", command, "",
+                       "manual mode: the operator allocates")
+            allow()
+        spid, _, _, _ = rotas.session_of(os.getpid())
+        me = next((r for r in parties.values()
+                   if r.get("session_pid") == spid), None)
+        claims = {s: r for s, r in rotas.read_dir(rotas.CLAIMS).items()
+                  if rotas.alive(r.get("session_pid"), r.get("session_start"))
+                  and rotas.parse(r["expires"]) > rotas.now()}
+    except Exception:
+        allow()
+
+    gpu, python, heavy = classify(command)
+
+    if not me:
+        if gpu or python or heavy:
+            warn_once(None, f"{len(parties)} agent sessions share this box and "
+                            f"you have not signed in. Run `rotas hello` before "
+                            f"anything heavy.")
+        allow()
+
+    party = me.get("display") or me.get("party") or me.get("slug")
+    is_capable = bool(me.get("gpu_capable"))
+    holds = claims.get(me["slug"])
+
+    if (gpu or (python and is_capable)) and not holds:
+        holder = next(iter(claims.values()), None)
+        where = (f"{holder.get('display') or holder.get('party')} holds it "
+                 f"until {holder['expires']} "
+                 f"({holder.get('why') or 'no reason given'})" if holder
+                 else "the card is currently unclaimed")
+        deny(
+            f"BLOCKED by rotas-guard: this looks like GPU work and you hold "
+            f"no lease.\n\n{len(parties)} sessions share this box and cannot "
+            f"see each other's GPU jobs; an unleased job is an invisible one. "
+            f"Right now {where}.\n\n"
+            f"Run `rotas status` to see the box, then:\n"
+            f"    rotas acquire gpu --mem 0.25 --minutes 30 --why \"<one line>\"\n"
+            f"and re-run this command once it is GRANTED.\n\n"
+            f"If this command does NOT touch the GPU the guard has guessed "
+            f"wrong: prefix the command with ROTAS_SKIP=1 and it runs.",
+            command, party
+        )
+
+    if (python or heavy) and not holds:
+        warn_once(party, f"{len(parties)} sessions share this box. Pin long "
+                         f"runs to your cores with "
+                         f"`taskset -c {me.get('cores') or '0-1'}`, and "
+                         f"declare anything sustained with `rotas acquire`.")
+    allow()
+
+
+if __name__ == "__main__":
+    main()
